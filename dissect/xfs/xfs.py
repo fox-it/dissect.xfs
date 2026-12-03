@@ -559,4 +559,7 @@ def _parse_ts(ts: int, is_bigtime: bool) -> int:
         sec -= 1 << 31
     else:
         sec, nsec = ts >> 32, ts & 0xFFFFFFFF
+        # Legacy timestamps count seconds as a signed 32-bit integer, negative values are before 1970
+        if sec & 0x80000000:
+            sec -= 1 << 32
     return (sec * 1000000000) + nsec

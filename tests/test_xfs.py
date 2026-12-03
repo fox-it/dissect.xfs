@@ -4,6 +4,8 @@ import datetime
 import stat
 from typing import BinaryIO
 
+import pytest
+
 from dissect.xfs.xfs import XFS
 
 
@@ -72,3 +74,27 @@ def test_symlinks(xfs_symlink_bin: BinaryIO) -> None:
 
     xfs = XFS(xfs_symlink_bin)
     assert xfs.get(path).link == "../../../../other/path/source/to/my/file.ext"
+
+
+@pytest.mark.parametrize("fixture", ["xfs_v4_bin", "xfs_v5_nobigtime_bin"])
+@pytest.mark.parametrize(
+    ("path", "mtime_ns", "atime_ns"),
+    [
+        ("ts_1960", -315619199500000000, -301233599750000000),
+        ("ts_1969", -250000000, -1000000000),
+        ("ts_1901", -2147483648000000000, -2147483648000000000),
+        ("ts_2038", 2147483647000000000, 0),
+    ],
+)
+def test_legacy_timestamps(
+    fixture: str, path: str, mtime_ns: int, atime_ns: int, request: pytest.FixtureRequest
+) -> None:
+    xfs = XFS(request.getfixturevalue(fixture))
+
+    node = xfs.get(path)
+    assert not node._has_bigtime()
+    assert node.mtime_ns == mtime_ns
+    assert node.atime_ns == atime_ns
+    assert node.mtime == datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(
+        microseconds=mtime_ns // 1000
+    )
