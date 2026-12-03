@@ -72,3 +72,16 @@ def test_symlinks(xfs_symlink_bin: BinaryIO) -> None:
 
     xfs = XFS(xfs_symlink_bin)
     assert xfs.get(path).link == "../../../../other/path/source/to/my/file.ext"
+
+
+def test_crtime_v2_inode(xfs_v4_bin: BinaryIO) -> None:
+    xfs = XFS(xfs_v4_bin)
+
+    assert xfs.version == 4
+    for path in ("/", "dir", "file", "btree", "link", "dir/a"):
+        node = xfs.get(path)
+        assert node.inode.di_version == 2
+        # Version 2 inodes do not store a creation time
+        assert node.crtime is None
+        assert node.crtime_ns is None
+        assert node.mtime == datetime.datetime(2023, 11, 14, 22, 13, 20, tzinfo=datetime.timezone.utc)
