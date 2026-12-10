@@ -346,11 +346,18 @@ class INode:
         return _parse_ts(self.inode.di_ctime, self._has_bigtime())
 
     @property
-    def crtime(self) -> datetime:
-        return ts.from_unix_ns(self.crtime_ns)
+    def crtime(self) -> datetime | None:
+        """The creation time, or ``None`` for inodes before version 3, which do not store one."""
+        if (crtime_ns := self.crtime_ns) is None:
+            return None
+        return ts.from_unix_ns(crtime_ns)
 
     @property
-    def crtime_ns(self) -> int:
+    def crtime_ns(self) -> int | None:
+        """The creation time in nanoseconds, or ``None`` for inodes before version 3, which do not store one."""
+        # The v3 fields, di_crtime included, are part of the data fork on older inodes
+        if self.inode.di_version < 3:
+            return None
         return _parse_ts(self.inode.di_crtime, self._has_bigtime())
 
     def listdir(self) -> dict[str, INode]:
