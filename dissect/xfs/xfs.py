@@ -301,23 +301,28 @@ class INode:
             raise NotASymlinkError(f"{self!r} is not a symlink")
 
         if self.inode.di_format != c_xfs.xfs_dinode_fmt.XFS_DINODE_FMT_LOCAL and self.xfs.version == 5:
-            # Almost always, symlinks (max size of 1024) fit within a block. If the block size if 512, we might
-            # need three blocks. These three blocks could theoretially be distributed over multiple extents.
-            # Linux kernel handles this by using sl_offset to piece the symlink back together.
-            # As this edge case of an edge case is very unlikely, it is unsupported until we observe it.
-            # Ticket: https://github.com/fox-it/dissect.xfs/issues/36
-            if len(self.dataruns) > 1:
-                raise NotImplementedError(f"{self!r} has a symlink distributed over multiple extents")
+            if not 0 < self.size <= c_xfs.XFS_SYMLINK_MAXLEN:
+                raise NotASymlinkError(f"{self!r} has invalid symlink size")
 
-            # We do not use open because for non-resident symlinks self.size does not include the symlink header
-            symlink_size = len(c_xfs.xfs_dsymlink_hdr) + self.size
-            fh = RunlistStream(self.xfs.fh, self.dataruns, symlink_size, self.xfs.block_size)
+            # Each extent has its own header, which is not included in the target size.
+            target = bytearray()
+            for run in self.dataruns:
+                fh = RunlistStream(self.xfs.fh, [run], run[1] * self.xfs.block_size, self.xfs.block_size)
+                header = c_xfs.xfs_dsymlink_hdr(fh)
+                if header.sl_magic != c_xfs.XFS_SYMLINK_MAGIC:
+                    raise NotASymlinkError(f"{self!r} has invalid symlink magic")
+                if header.sl_offset != len(target) or not 0 < header.sl_bytes <= self.size - len(target):
+                    raise NotASymlinkError(f"{self!r} has invalid symlink offset or length")
 
-            header = c_xfs.xfs_dsymlink_hdr(fh)
-            if header.sl_magic != c_xfs.XFS_SYMLINK_MAGIC:
-                raise NotASymlinkError(f"{self!r} has invalid symlink magic")
+                chunk = fh.read(header.sl_bytes)
+                if len(chunk) != header.sl_bytes:
+                    raise NotASymlinkError(f"{self!r} has incomplete symlink data")
+                target.extend(chunk)
 
-            return fh.read(header.sl_bytes).decode(errors="surrogateescape")
+            if len(target) != self.size:
+                raise NotASymlinkError(f"{self!r} has incomplete symlink data")
+
+            return target.decode(errors="surrogateescape")
 
         return self.open().read().decode(errors="surrogateescape")
 
