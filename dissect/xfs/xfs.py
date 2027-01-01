@@ -28,6 +28,11 @@ log = logging.getLogger(__name__)
 log.setLevel(os.getenv("DISSECT_LOG_XFS", "CRITICAL"))
 
 
+# More B+Tree levels than any real tree has: Linux computes each tree's maximum from the file system's geometry, and
+# the old fixed XFS_BTREE_MAXLEVELS was 9. A deeper node is damage.
+MAX_BTREE_LEVELS = 16
+
+
 class XFS:
     def __init__(self, fh: BinaryIO):
         self.fh = fh
@@ -97,78 +102,82 @@ class XFS:
         for record in self.walk_small_tree(block, agnum, 16, (c_xfs.XFS_IBT_MAGIC, c_xfs.XFS_IBT_CRC_MAGIC)):
             yield c_xfs.xfs_inobt_rec(record)
 
-    def walk_extents(self, block: int) -> Iterator[tuple[int, int, int, int]]:
-        for record in self.walk_large_tree(block, 16, (c_xfs.XFS_BMAP_MAGIC, c_xfs.XFS_BMAP_CRC_MAGIC)):
+    def walk_extents(
+        self, block: int, level: int | None = None, seen: set[int] | None = None
+    ) -> Iterator[tuple[int, int, int, int]]:
+        for record in self.walk_large_tree(block, 16, (c_xfs.XFS_BMAP_MAGIC, c_xfs.XFS_BMAP_CRC_MAGIC), level, seen):
             yield parse_fsblock(record)
 
-    def walk_large_tree(self, block: int, leaf_size: int, magic: list[int] | None = None) -> Iterator[bytes]:
-        self.fh.seek(block * self.block_size)
-        root = self._lblock_s(self.fh)
-
-        yield from self._walk_large_tree(root, leaf_size, magic)
+    def walk_large_tree(
+        self,
+        block: int,
+        leaf_size: int,
+        magic: list[int] | None = None,
+        level: int | None = None,
+        seen: set[int] | None = None,
+    ) -> Iterator[bytes]:
+        yield from self._walk_tree(block, leaf_size, magic, False, 0, level, set() if seen is None else seen)
 
     def walk_small_tree(
         self, block: int, agnum: int, leaf_size: int, magic: list[int] | None = None
     ) -> Iterator[bytes]:
         block = agnum * self.sb.sb_agblocks + block
-        self.fh.seek(block * self.block_size)
-        root = self._sblock_s(self.fh)
+        yield from self._walk_tree(block, leaf_size, magic, True, agnum, None, set())
 
-        yield from self._walk_small_tree(root, leaf_size, agnum, magic)
-
-    def _walk_small_tree(
+    def _walk_tree(
         self,
-        node: c_xfs.xfs_btree_sblock | c_xfs.xfs_btree_sblock_crc,
+        block: int,
         leaf_size: int,
+        magic: list[int] | None,
+        small: bool,
         agnum: int,
-        magic: list[int] | None = None,
+        level: int | None,
+        seen: set[int],
     ) -> Iterator[bytes]:
+        # Each node is checked before its children are read: a crafted tree whose pointers lead back to a node, or
+        # all to one child, would be walked forever or fan out geometrically
+        if block in seen:
+            raise Error(f"B+Tree refers to block {block} twice")
+        seen.add(block)
+
         fh = self.fh
+        header = self._sblock_s if small else self._lblock_s
+        ptr_size = 4 if small else 8
+
+        fh.seek(block * self.block_size)
+        node = header(fh)
+
         if magic and node.bb_magic not in magic:
             magic_values = ", ".join([f"0x{magic_value:x}" for magic_value in magic])
             raise Error(f"B+Tree node has invalid magic. Expected one of ({magic_values}), got 0x{node.bb_magic:x}")
 
+        if node.bb_level > MAX_BTREE_LEVELS or (level is not None and node.bb_level != level):
+            raise Error(f"B+Tree node at block {block} has level {node.bb_level}, expected {level}")
+
+        room = self.block_size - len(header)
         if node.bb_level == 0:
+            if node.bb_numrecs > room // leaf_size:
+                raise Error(f"B+Tree leaf at block {block} has {node.bb_numrecs} records, more than fit")
+
             buf = fh.read(node.bb_numrecs * leaf_size)
             for rec_num in range(node.bb_numrecs):
                 yield buf[rec_num * leaf_size : (rec_num + 1) * leaf_size]
         else:
             # Pointers start around halfway, we should already be at offset len(struct)
-            maxrecs = (self.block_size - len(self._sblock_s)) // 8
-            fh.seek(maxrecs * 4, io.SEEK_CUR)
-            ptrs = c_xfs.uint32[node.bb_numrecs](fh)
+            maxrecs = room // (2 * ptr_size)
+            if node.bb_numrecs > maxrecs:
+                raise Error(f"B+Tree node at block {block} has {node.bb_numrecs} records, more than its {maxrecs}")
+
+            fh.seek(maxrecs * ptr_size, io.SEEK_CUR)
+            ptrs = (c_xfs.uint32 if small else c_xfs.uint64)[node.bb_numrecs](fh)
             for ptr in ptrs:
-                block = agnum * self.sb.sb_agblocks + ptr
-                fh.seek(block * self.block_size)
+                if small:
+                    child = agnum * self.sb.sb_agblocks + ptr
+                else:
+                    child_agnum, blknum = fsb_to_bb(ptr, self.sb.sb_agblklog)
+                    child = child_agnum * self.sb.sb_agblocks + blknum
 
-                yield from self._walk_small_tree(self._sblock_s(fh), leaf_size, agnum, magic)
-
-    def _walk_large_tree(
-        self,
-        node: c_xfs.xfs_btree_lblock | c_xfs.xfs_btree_lblock_crc,
-        leaf_size: int,
-        magic: list[int] | None = None,
-    ) -> Iterator[bytes]:
-        fh = self.fh
-        if magic and node.bb_magic not in magic:
-            magic_values = ", ".join([f"0x{magic_value:x}" for magic_value in magic])
-            raise Error(f"B+Tree node has invalid magic. Expected one of ({magic_values}), got 0x{node.bb_magic:x}")
-
-        if node.bb_level == 0:
-            buf = fh.read(node.bb_numrecs * leaf_size)
-            for rec_num in range(node.bb_numrecs):
-                yield buf[rec_num * leaf_size : (rec_num + 1) * leaf_size]
-        else:
-            # Pointers start around halfway, we should already be at offset len(struct)
-            maxrecs = (self.block_size - len(self._lblock_s)) // 16
-            fh.seek(maxrecs * 8, io.SEEK_CUR)
-            ptrs = c_xfs.uint64[node.bb_numrecs](fh)
-            for ptr in ptrs:
-                agnum, blknum = fsb_to_bb(ptr, self.sb.sb_agblklog)
-                block = agnum * self.sb.sb_agblocks + blknum
-                fh.seek(block * self.block_size)
-
-                yield from self._walk_large_tree(self._lblock_s(fh), leaf_size, magic)
+                yield from self._walk_tree(child, leaf_size, magic, small, agnum, node.bb_level - 1, seen)
 
 
 class AllocationGroup:
@@ -212,10 +221,12 @@ class AllocationGroup:
     ) -> INode:
         return INode(self, inum, filename, filetype)
 
-    def walk_extents(self, fsb: int) -> Iterator[tuple[int, int, int, int]]:
+    def walk_extents(
+        self, fsb: int, level: int | None = None, seen: set[int] | None = None
+    ) -> Iterator[tuple[int, int, int, int]]:
         agnum, blknum = fsb_to_bb(fsb, self.sb.sb_agblklog)
         block = agnum * self.xfs.sb.sb_agblocks + blknum
-        yield from self.xfs.walk_extents(block)
+        yield from self.xfs.walk_extents(block, level, seen)
 
     def walk_agi(self) -> Iterator[c_xfs.xfs_inobt_rec]:
         yield from self.xfs.walk_agi(self.agi.agi_root, self.num)
@@ -511,11 +522,15 @@ class INode:
 
             # Pointers start around halfway
             maxrecs = (df.size - 4) // 16
+            if root.bb_numrecs > maxrecs or not 1 <= root.bb_level <= MAX_BTREE_LEVELS:
+                raise Error(f"{self!r} has a B+Tree root of level {root.bb_level} with {root.bb_numrecs} records")
+
             df.seek(4 + maxrecs * 8)
             ptrs = c_xfs.uint64[root.bb_numrecs](df)
 
+            seen = set()  # shared by the root's subtrees
             for ptr in ptrs:
-                yield from self.ag.walk_extents(ptr)
+                yield from self.ag.walk_extents(ptr, root.bb_level - 1, seen)
 
     def open(self) -> BinaryIO:
         if self.inode.di_format == c_xfs.xfs_dinode_fmt.XFS_DINODE_FMT_LOCAL:
